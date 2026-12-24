@@ -54,8 +54,9 @@ $orm = OrmFactory::connect('sqlite::memory:');            // or the URI sqlite:/
 
 Configuration notes:
 
-- **URI** - percent-encoded credentials are decoded (`p%40ss` → `p@ss`); recognised query parameters (`charset`, `unix_socket`) are forwarded, unknown ones (e.g. `serverVersion`) are silently ignored for compatibility with configs written for other stacks.
+- **URI** - percent-encoded credentials are decoded (`p%40ss` → `p@ss`); query parameters are driver options (`charset`, `sslmode`, ...). Only `serverVersion`, written by other stacks, is ignored; an unknown one raises a `ConnectionException`, so a misspelt security option never goes unnoticed. The reserved characters of a password (`@ : / ? #`) must be percent-encoded.
 - **DSN** - a bare PDO DSN cannot carry credentials; when a user/password is needed, use the URI form or the array form (`['dsn' => ..., 'user' => ..., 'password' => ...]`).
+- **TLS** - PostgreSQL: `sslmode`, `sslrootcert`, `sslcert`, `sslkey`. MySQL: `ssl_ca`, `ssl_cert`, `ssl_key`, and `ssl_verify` (the certificate is verified unless it is `false`; TLS is only used when one of the first three is given). SQL Server: `encrypt`, `trust_server_certificate`.
 - **Security** - when a URI cannot be parsed, the exception deliberately never echoes the configuration string, so credentials can't leak into logs. Keep connection strings in environment variables, not in code.
 
 ### Multiple databases
@@ -91,7 +92,7 @@ $connection = (new PdoDriver())->connect(OrmFactory::normalise('mysql://app:secr
 $orm = DbManager::create($connection);
 ```
 
-PDO is configured for real prepared statements (`ATTR_EMULATE_PREPARES => false`), exception error mode, and associative fetch. Pass integer-keyed PDO attributes under the `options` key of the array form to override. Every binding - bulk or individual - travels with its inferred PDO type (`int`, `bool`, `null`, `string`), never as a stringly-typed blob. The SQL dialect ([see Platforms](#sql-dialects-platform-layer)) is resolved from the PDO driver name at connection time.
+PDO is configured for real prepared statements (`ATTR_EMULATE_PREPARES => false`), exception error mode, and associative fetch. Pass integer-keyed PDO attributes under the `options` key of the array form to override. When you build the `PDO` instance yourself for MySQL, enable `ATTR_FOUND_ROWS`: without it, an UPDATE that changes nothing looks like a lost row to the unit of work. Every binding - bulk or individual - travels with its inferred PDO type (`int`, `bool`, `null`, `string`), never as a stringly-typed blob. Backed enums and dates are converted, a stream is sent as a binary value (use one for a PostgreSQL `BYTEA` column), and an array or a plain object is refused. The SQL dialect ([see Platforms](#sql-dialects-platform-layer)) is resolved from the PDO driver name at connection time.
 
 ### Query logging
 
@@ -209,13 +210,20 @@ Clause operators: `eq · neq · gt · gte · lt · lte · like · notLike · reg
 
 ### Validated by default, raw by intent
 
-The standard surfaces are **hard-validated**: operators against a closed whitelist, sort directions against `ASC|DESC`, and every column reaching a non-parameterisable clause (WHERE/HAVING column, ORDER BY, GROUP BY) against a strict identifier pattern (`col` or `alias.col`, nothing else). A user-supplied sort field or operator can therefore be passed straight through - an injection payload raises a `QueryException`, it never reaches the SQL.
+The standard surfaces are **hard-validated**: operators against a closed whitelist, sort directions against `ASC|DESC`, and every column reaching a non-parameterisable clause (WHERE/HAVING column, ORDER BY, GROUP BY) against a strict identifier pattern (`col` or `alias.col`, nothing else). A table name (FROM, JOIN, INSERT, UPDATE) is one to three names, bare or quoted, and an optional alias; for a subquery, write the statement with `$orm->query($sql, $bindings)`. An injection payload raises a `QueryException`, it never reaches the SQL. A valid name still designates any column of the table, though: check a visitor's choice against your own list, or they could sort on `password_hash` and guess it row by row.
 
 ```php
-$orm->query()->from('users')->orderBy($_GET['sort'] ?? 'id', $_GET['dir'] ?? 'ASC'); // safe
+$sort = $_GET['sort'] ?? 'id';
+if (!in_array($sort, ['id', 'name', 'created_at'], true)) {
+    $sort = 'id';
+}
+
+$orm->query()->from('users')->orderBy($sort, $_GET['dir'] ?? 'ASC');
 ```
 
-When you need native SQL power (functions, JSON paths, aggregates), reach for the explicit **raw escape hatches**. They emit the expression verbatim - and PHPStan's `literal-string` constraint rejects any expression assembled from runtime input at the call site, so values must travel through `?` bindings:
+Two standard arguments are emitted **verbatim** because they take expressions: the columns of `select()` and the `ON` condition of a manual `join()`. Never build them from a visitor's input: check it against a list first, as above.
+
+When you need native SQL power (functions, JSON paths, aggregates), reach for the explicit **raw escape hatches**. They emit the expression verbatim (in parentheses for a predicate, so an `OR` stays inside it) - and PHPStan's `literal-string` constraint rejects any expression assembled from runtime input at the call site, so values must travel through `?` bindings:
 
 ```php
 $orm->query()
@@ -292,10 +300,13 @@ $orm->query()->update('users')->set('name', 'Grace H.')->where('id', '=', 7)->ex
 $orm->query()->from('users')->delete()->where('id', '=', 7)->execute();
 ```
 
+UPDATE and DELETE only take `where()` predicates. A `join()`, an `orderBy()` or a `limit()` raises a `QueryException` rather than being ignored; for those, write the SQL of your engine: `$orm->query('DELETE FROM logs ORDER BY id LIMIT 100')`.
+
+The builder binds values with the PHP type they have. On MySQL, comparing a text column with an integer converts the column (`token = 0` matches every token that starts with a letter): cast what comes from a JSON body, or use `findBy()`, which converts each value to the type of the property.
+
 Inspect compiled output without executing: `->toSql()`, `->getBindings()`, or `->debug()`.
 
 ## 3. Repositories
-
 `repository()` returns an entity-typed repository (cached per class). Primary-key lookups consult the Identity Map before touching the database, so a row is represented by a single instance for the lifetime of the Unit of Work.
 
 ```php
@@ -314,6 +325,8 @@ $users->query()          // entity-scoped builder (getEntities() ready)
     ->where('status', '=', 'active')
     ->getEntities();
 ```
+
+`find()` accepts exactly the columns of the key and refuses any other array. A value the column cannot hold (`find('abc')` on an integer key) matches no row; no query is sent.
 
 ### Custom repositories
 
@@ -346,7 +359,7 @@ $admins = $orm->repository(User::class)->activeAdmins();
 
 ## 4. Unit of Work
 
-Mutations are staged and applied on `flush()`. Updates are derived from a snapshot diff - only changed columns are written. A generated identifier is back-filled onto the entity after insert.
+Mutations are staged and applied on `flush()`. Updates are derived from a snapshot diff - only changed columns are written. A generated identifier is back-filled onto the entity after insert, whatever the engine generates (counter, UUID default); on MySQL, only an auto-increment can be read back, so assign any other key yourself.
 
 ```php
 $user = new User();
@@ -367,13 +380,15 @@ $orm->flush();              // DELETE
 
 The unit of work keeps every loaded entity in its identity map, so `find()` returns the same
 instance for the same row without querying again. In a classic PHP request this state dies
-with the request. In a worker process where one `DbManager` serves many requests, clear it at
-the end of each request; otherwise later requests read stale entities and memory grows:
+with the request. In a worker process where one `DbManager` serves many requests, reset it at
+the end of each request; otherwise later requests read stale entities, or write inside a
+transaction the previous one left open:
 
 ```php
-$orm->unitOfWork()->clear();   // forgets loaded entities and pending intentions
+$orm->reset();   // rolls back an open transaction, forgets entities and pending intentions
 ```
 
+When the server closed the connection, `reset()` and every query throw: build a new manager.
 With `gadwinn/framework`, declare it in `config/reset.php`: it then runs after each request,
 only if the manager was used.
 
@@ -382,6 +397,7 @@ only if the manager was used.
 The flush pipeline fails loudly instead of drifting silently:
 
 - **Re-entrant flush** - a lifecycle hook or listener calling `flush()` from inside a running flush raises `OrmException` instead of double-writing or recursing. Staging *intentions* from a hook (`persist()` without flush) is supported: they survive the running flush and are written by the next one.
+- **Modified primary key** - changing the key of a loaded entity is refused, since the write would hit the row that owns the new key. Remove the entity and persist a new one.
 - **Incomplete primary key** - an UPDATE/DELETE whose entity has no fully-initialised key is rejected before any hook fires (a `pk = NULL` predicate would silently match nothing).
 - **Lost update detection** - an UPDATE/DELETE that affects zero rows (the row vanished under a concurrent transaction) aborts the flush, rolls back, and purges the now-stale in-memory state.
 
@@ -419,7 +435,7 @@ For concurrent runtimes (Swoole/RoadRunner/FrankenPHP), install a context-aware 
 
 ## Transactions
 
-Closure form commits on return and rolls back on any throwable. A rollback also purges in-memory state (Unit of Work + Identity Map) so the next operation re-fetches clean rows. Calls **nest**: only the outermost `transaction()` opens and resolves the physical transaction; inner calls participate, and an inner failure rolls back the whole unit.
+Closure form commits on return and rolls back on any throwable. A rollback also purges in-memory state (Unit of Work + Identity Map) so the next operation re-fetches clean rows. Calls **nest**: only the outermost `transaction()` opens and resolves the physical transaction; inner calls participate, and an inner failure rolls back the whole unit: even when the error is caught, committing raises a `TransactionException` and rolls back instead.
 
 ```php
 use G\Orm\Contract\DbManagerInterface;
@@ -495,13 +511,18 @@ An `offset()` without a `limit()` works everywhere (MySQL and SQLite receive the
 
 Rich property types cross the database boundary through `ValueConverterInterface` (`toDatabase()` / `fromDatabase()`), resolved by the property's declared or inferred type. Conversion happens at extraction as well as hydration, so **snapshots, change diffs and bindings all operate on the scalar form**: an equal-but-distinct object instance is never a phantom change, and no reference type is shared between an entity and its snapshot.
 
-`DateTimeImmutable` ships built-in (stored as `Y-m-d H:i:s`; a malformed database string raises a typed `OrmException`). Register your own when wiring manually:
+`DateTimeImmutable` ships built-in. A value is converted to the default time zone of PHP (`date_default_timezone_get()`) and stored without its fraction of a second, in the format of the engine; reading it back gives the same instant as long as that setting does not change. A malformed or empty database string raises a typed `OrmException`. Register your own when wiring manually:
 
 ```php
 use G\Orm\Hydrator\Hydrator;
+use G\Orm\Hydrator\Type\DateTimeImmutableConverter;
+
+$dates = new DateTimeImmutableConverter($platform->getDateTimeFormat());
 
 $hydrator = new Hydrator($metadataReader, [
     Money::class => new MoneyConverter(),   // keyed by property type
+    DateTimeImmutable::class => $dates,     // the format of your engine
+    DateTimeInterface::class => $dates,
 ]);
 ```
 

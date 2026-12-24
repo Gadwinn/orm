@@ -25,15 +25,16 @@ interface QueryBuilderInterface
 {
     /**
      * Set the selected columns. Defaults to '*' when never called.
+     *
+     * Each entry is emitted verbatim, so that expressions are allowed ("COUNT(*) AS n"): never pass
+     * a name received from a visitor without checking it against a list.
      */
     public function select(string ...$columns): static;
 
     /**
-     * Set the target table(s) for SELECT and DELETE statements.
+     * Set the target table(s) of a SELECT, or the single table of a DELETE.
      *
-     * Variadic to support multi-table statements (e.g. a multi-table
-     * DELETE: "DELETE t1, t2 FROM table1 t1 JOIN table2 t2 ..."). For raw
-     * tables, aliases are expressed inline within each entry ('users u'). For
+     * For raw tables, aliases are expressed inline within each entry ('users u'). For
      * a mapped entity class, an alias may be supplied as the immediately
      * following argument (from(User::class, 'u')); it defaults to the table
      * name. The first mapped entity becomes the active context for
@@ -96,7 +97,7 @@ interface QueryBuilderInterface
      * at call time.
      *
      * @param literal-string $expression
-     * @param list<mixed>    $bindings
+     * @param array<mixed>   $bindings
      *
      * @throws \G\Orm\Exception\QueryException When the expression is blank.
      */
@@ -114,7 +115,9 @@ interface QueryBuilderInterface
      *
      * @param class-string|string $tableOrEntity
      * @param string|null         $aliasOrCondition Entity alias, or the ON
-     *                                              condition for the manual form.
+     *                                              condition for the manual form,
+     *                                              emitted verbatim: never build it
+     *                                              from runtime input.
      */
     public function join(string $tableOrEntity, ?string $aliasOrCondition = null): static;
 
@@ -144,8 +147,10 @@ interface QueryBuilderInterface
      *
      * The column is validated against the identifier whitelist and the
      * direction against {ASC, DESC} (case-insensitive) at runtime, so a
-     * free-string sort parameter can be passed safely; an unknown direction or
-     * an unsafe identifier raises a QueryException.
+     * free-string sort parameter cannot inject SQL; an unknown direction or
+     * an unsafe identifier raises a QueryException. It can still name any
+     * column of the table: check a visitor's choice against the list of
+     * columns they may sort on.
      */
     public function orderBy(string $column, string $direction = 'ASC'): static;
 
@@ -212,7 +217,7 @@ interface QueryBuilderInterface
      * expression is rejected at call time.
      *
      * @param literal-string $expression
-     * @param list<mixed>    $bindings
+     * @param array<mixed>   $bindings
      *
      * @throws \G\Orm\Exception\QueryException When the expression is blank.
      */
@@ -277,8 +282,10 @@ interface QueryBuilderInterface
     public function set(string|array $column, mixed $value = null): static;
 
     /**
-     * Mark the statement as a DELETE. Target table(s) come from from(),
-     * which supports multi-table deletes.
+     * Mark the statement as a DELETE on the table given to from().
+     *
+     * Like UPDATE, it only takes WHERE predicates: a join, an ORDER BY or a
+     * LIMIT raises a QueryException instead of being ignored.
      */
     public function delete(): static;
 

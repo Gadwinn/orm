@@ -25,6 +25,8 @@ use G\Orm\Exception\QueryException;
  */
 final class SqlCompiler implements SqlCompilerInterface
 {
+    private const ALIAS_PATTERN = '/\s+(?:AS\s+)?\w+$/Di';
+
     public function __construct(
         private readonly PlatformInterface $platform = new SqlitePlatform(),
     ) {
@@ -46,6 +48,7 @@ final class SqlCompiler implements SqlCompilerInterface
             throw new QueryException('A SELECT statement requires at least one FROM table.');
         }
 
+        $this->rejectClauses('SELECT', ['VALUES/SET' => $state->values]);
         $columns = $state->columns === [] ? '*' : implode(', ', $state->columns);
 
         $sql = 'SELECT ' . $columns . ' FROM ' . implode(', ', $state->from);
@@ -81,16 +84,13 @@ final class SqlCompiler implements SqlCompilerInterface
             throw new QueryException('An INSERT statement requires a target table.');
         }
 
-        if ($state->values === []) {
+        if ($state->values === [] && $state->generatedKey === null) {
             throw new QueryException('An INSERT statement requires at least one value.');
         }
 
-        $columns = array_keys($state->values);
-        $placeholders = implode(', ', array_fill(0, count($columns), '?'));
+        $this->rejectClauses('INSERT', ['WHERE' => $state->wheres] + $this->selectClauses($state));
 
-        $sql = 'INSERT INTO ' . $state->table
-            . ' (' . implode(', ', $columns) . ')'
-            . ' VALUES (' . $placeholders . ')';
+        $sql = $this->platform->compileInsert($state->table, array_keys($state->values), $state->generatedKey);
 
         return new CompiledQuery($sql, array_values($state->values));
     }
@@ -105,6 +105,7 @@ final class SqlCompiler implements SqlCompilerInterface
             throw new QueryException('An UPDATE statement requires at least one assignment.');
         }
 
+        $this->rejectClauses('UPDATE', $this->selectClauses($state));
         $assignments = [];
         $bindings = [];
         foreach ($state->values as $column => $value) {
@@ -126,12 +127,17 @@ final class SqlCompiler implements SqlCompilerInterface
     private function compileDelete(QueryState $state): CompiledQuery
     {
         if ($state->from === []) {
-            throw new QueryException('A DELETE statement requires at least one FROM table.');
+            throw new QueryException('A DELETE statement requires a FROM table.');
         }
 
-        $sql = 'DELETE FROM ' . implode(', ', $state->from);
-        $sql .= $this->compileJoins($state->joins);
+        if (count($state->from) > 1) {
+            throw new QueryException('A DELETE statement targets a single table.');
+        }
 
+        $this->rejectClauses('DELETE', ['VALUES/SET' => $state->values] + $this->selectClauses($state));
+
+        // The alias of a mapped entity is not accepted here by every engine
+        $sql = 'DELETE FROM ' . preg_replace(self::ALIAS_PATTERN, '', $state->from[0]);
         $bindings = [];
 
         [$whereSql, $whereBindings] = $this->compilePredicates($state->wheres);
@@ -141,6 +147,37 @@ final class SqlCompiler implements SqlCompilerInterface
         }
 
         return new CompiledQuery($sql, $bindings);
+    }
+
+    /**
+     * The clauses only a SELECT carries.
+     *
+     * @return array<string, mixed>
+     */
+    private function selectClauses(QueryState $state): array
+    {
+        return [
+            'JOIN' => $state->joins,
+            'GROUP BY' => $state->groupBy,
+            'HAVING' => $state->having,
+            'ORDER BY' => $state->orderBy,
+            'LIMIT' => $state->limit,
+            'OFFSET' => $state->offset,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $clauses
+     *
+     * @throws QueryException When a clause the statement would ignore is set.
+     */
+    private function rejectClauses(string $statement, array $clauses): void
+    {
+        foreach ($clauses as $clause => $value) {
+            if ($value !== null && $value !== []) {
+                throw QueryException::unsupportedClause($statement, $clause);
+            }
+        }
     }
 
     /**
@@ -195,9 +232,9 @@ final class SqlCompiler implements SqlCompilerInterface
     private function compilePredicate(array $predicate): array
     {
         if ($predicate['raw']) {
-            // A trusted havingRaw() fragment: the placeholders already live in
-            // the expression, so it is emitted verbatim with its own bindings.
-            return [$predicate['column'], $predicate['values']];
+            // A trusted raw fragment carries its own placeholders. The
+            // parentheses keep an OR inside it from escaping its neighbours.
+            return ['(' . $predicate['column'] . ')', $predicate['values']];
         }
 
         $column = $predicate['column'];

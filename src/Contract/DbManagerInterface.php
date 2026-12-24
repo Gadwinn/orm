@@ -98,6 +98,10 @@ interface DbManagerInterface
      * The transaction is committed when the callback returns normally and
      * rolled back if it throws. The callback's return value is forwarded.
      *
+     * Calls nest: an inner call takes part in the outer transaction, and once
+     * it has failed the whole can only be rolled back, even if the callback
+     * catches the error.
+     *
      * @template TReturn
      *
      * @param callable(self): TReturn $work
@@ -117,7 +121,8 @@ interface DbManagerInterface
     public function beginTransaction(): void;
 
     /**
-     * Commit the active SQL transaction.
+     * Commit the active SQL transaction. When a nested operation failed
+     * inside it, it is rolled back instead and the exception says so.
      *
      * @throws \G\Orm\Exception\TransactionException
      */
@@ -129,4 +134,13 @@ interface DbManagerInterface
      * @throws \G\Orm\Exception\TransactionException
      */
     public function rollBack(): void;
+
+    /**
+     * Forget everything the current request did: roll back a transaction left
+     * open, then clear the Unit Of Work. To call between two requests in a
+     * long-running worker.
+     *
+     * @throws \G\Orm\Exception\TransactionException
+     */
+    public function reset(): void;
 }

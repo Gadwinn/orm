@@ -66,6 +66,29 @@ interface UnitOfWorkInterface
     public function register(object $entity, int|string|array $id, ?array $loadedFields = null): void;
 
     /**
+     * Turn a database row into its managed entity.
+     *
+     * The instance already managed for that row is returned when there is
+     * one; the properties a previous partial selection had left out are then
+     * filled in from the row, except those modified since. A row without its
+     * primary key gives an entity that is not tracked.
+     *
+     * @template T of object
+     *
+     * @param class-string<T>      $entityClass
+     * @param array<string, mixed> $row
+     *
+     * @return T
+     */
+    public function load(string $entityClass, array $row): object;
+
+    /**
+     * Whether a managed entity comes from a selection that left some of its
+     * columns out.
+     */
+    public function isPartial(object $entity): bool;
+
+    /**
      * Stop tracking an entity. Its snapshot and Identity Map entry are
      * dropped; it is removed from every pending queue.
      */
@@ -96,6 +119,14 @@ interface UnitOfWorkInterface
      * requests/coroutines on persistent runtimes.
      */
     public function clear(): void;
+
+    /**
+     * Record (or forget) that an operation failed inside the current
+     * transaction, which must then be rolled back as a whole.
+     */
+    public function setRollbackOnly(bool $rollbackOnly): void;
+
+    public function isRollbackOnly(): bool;
 
     /**
      * Return the Identity Map backing this Unit Of Work.

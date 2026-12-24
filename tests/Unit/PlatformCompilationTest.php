@@ -188,4 +188,53 @@ final class PlatformCompilationTest extends OrmTestCase
     {
         return new QueryBuilder(new SqlCompiler($platform), $this->connection);
     }
+
+    public function testEachPlatformReadsAGeneratedKeyBack(): void
+    {
+        $columns = ['a', 'b'];
+
+        self::assertSame('INSERT INTO t (a, b) VALUES (?, ?)', (new MySqlPlatform())->compileInsert('t', $columns, 'id'));
+        self::assertSame('INSERT INTO t () VALUES ()', (new MySqlPlatform())->compileInsert('t', [], 'id'));
+        self::assertSame(
+            'INSERT INTO t (a, b) VALUES (?, ?) RETURNING id',
+            (new PostgreSqlPlatform())->compileInsert('t', $columns, 'id')
+        );
+        self::assertSame(
+            'INSERT INTO t DEFAULT VALUES RETURNING id',
+            (new PostgreSqlPlatform())->compileInsert('t', [], 'id')
+        );
+        self::assertSame(
+            'INSERT INTO t (a, b) VALUES (?, ?)',
+            (new SqlitePlatform())->compileInsert('t', $columns, 'id')
+        );
+        self::assertSame(
+            'INSERT INTO t (a, b) VALUES (?, ?) RETURNING id',
+            (new SqlitePlatform(true))->compileInsert('t', $columns, 'id')
+        );
+        self::assertSame(
+            'SET NOCOUNT ON; DECLARE @generated TABLE (id NVARCHAR(4000)); '
+            . 'INSERT INTO t (a, b) OUTPUT INSERTED.id INTO @generated VALUES (?, ?); '
+            . 'SELECT id FROM @generated; SET NOCOUNT OFF',
+            (new SqlServerPlatform())->compileInsert('t', $columns, 'id')
+        );
+        self::assertSame(
+            'INSERT INTO t (a, b) VALUES (?, ?)',
+            (new SqlServerPlatform())->compileInsert('t', $columns)
+        );
+    }
+
+    public function testSqlServerNeverFetchesZeroRows(): void
+    {
+        self::assertStringEndsWith(
+            ' OFFSET 9223372036854775807 ROWS FETCH NEXT 1 ROWS ONLY',
+            $this->builder(new SqlServerPlatform())->from('users')->orderBy('id')->limit(0)->toSql()
+        );
+    }
+
+    public function testEachPlatformHasAnUnambiguousDateFormat(): void
+    {
+        self::assertSame('Y-m-d H:i:s', (new MySqlPlatform())->getDateTimeFormat());
+        self::assertSame('Y-m-d H:i:sP', (new PostgreSqlPlatform())->getDateTimeFormat());
+        self::assertSame('Y-m-d\TH:i:s', (new SqlServerPlatform())->getDateTimeFormat());
+    }
 }

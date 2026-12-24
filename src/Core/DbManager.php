@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace G\Orm\Core;
 
+use DateTimeImmutable;
+use DateTimeInterface;
 use G\Orm\Compiler\SqlCompiler;
 use G\Orm\Compiler\SqlCompilerInterface;
 use G\Orm\Contract\DbManagerInterface;
@@ -13,7 +15,9 @@ use G\Orm\Contract\MetadataReaderInterface;
 use G\Orm\Contract\QueryBuilderInterface;
 use G\Orm\Contract\RepositoryInterface;
 use G\Orm\Contract\UnitOfWorkInterface;
+use G\Orm\Exception\TransactionException;
 use G\Orm\Hydrator\Hydrator;
+use G\Orm\Hydrator\Type\DateTimeImmutableConverter;
 use G\Orm\Metadata\MetadataReader;
 use G\Orm\Query\QueryBuilder;
 use G\Orm\Repository\Repository;
@@ -56,10 +60,15 @@ final class DbManager implements DbManagerInterface
     public static function create(ConnectionInterface $connection, ?EventDispatcherInterface $dispatcher = null): self
     {
         $metadata = new MetadataReader();
-        $hydrator = new Hydrator($metadata);
+        $platform = $connection->getPlatform();
+        $dates = new DateTimeImmutableConverter($platform->getDateTimeFormat());
+        $hydrator = new Hydrator($metadata, [
+            DateTimeImmutable::class => $dates,
+            DateTimeInterface::class => $dates,
+        ]);
         // The compiler speaks the dialect of the engine this connection is
         // bound to; the platform was resolved once at connection time.
-        $compiler = new SqlCompiler($connection->getPlatform());
+        $compiler = new SqlCompiler($platform);
         $identityMap = new IdentityMap();
         $unitOfWork = new UnitOfWork($connection, $compiler, $metadata, $hydrator, $identityMap, $dispatcher);
 
@@ -89,7 +98,6 @@ final class DbManager implements DbManagerInterface
                 $this->compiler,
                 $this->connection,
                 $this->metadata,
-                $this->hydrator,
                 $this->unitOfWork,
             );
         }
@@ -131,44 +139,75 @@ final class DbManager implements DbManagerInterface
         // inner failure propagates to the owner, which rolls back and purges.
         $ownsTransaction = !$this->connection->inTransaction();
         if ($ownsTransaction) {
-            $this->connection->beginTransaction();
+            $this->beginTransaction();
         }
 
         try {
             $result = $work($this);
 
             if ($ownsTransaction) {
-                $this->connection->commit();
+                $this->commit();
             }
         } catch (Throwable $exception) {
             if ($ownsTransaction) {
-                if ($this->connection->inTransaction()) {
-                    $this->connection->rollBack();
-                }
-
-                $this->purgeStaleState();
+                $this->abort();
+            } else {
+                $this->unitOfWork->setRollbackOnly(true);
             }
 
             throw $exception;
         }
-
         return $result;
     }
 
     public function beginTransaction(): void
     {
+        $this->unitOfWork->setRollbackOnly(false);
         $this->connection->beginTransaction();
     }
 
     public function commit(): void
     {
+        if ($this->unitOfWork->isRollbackOnly()) {
+            $this->rollBack();
+
+            throw TransactionException::rollbackOnly();
+        }
+
         $this->connection->commit();
     }
 
     public function rollBack(): void
     {
-        $this->connection->rollBack();
+        try {
+            $this->connection->rollBack();
+        } finally {
+            $this->purgeStaleState();
+        }
+    }
+
+    public function reset(): void
+    {
+        if ($this->connection->inTransaction()) {
+            $this->rollBack();
+
+            return;
+        }
+
         $this->purgeStaleState();
+    }
+
+    /**
+     * Roll back after a failure. When the connection itself is lost, the
+     * rollback fails too; the original error is the one worth reporting.
+     */
+    private function abort(): void
+    {
+        try {
+            $this->reset();
+        } catch (TransactionException) {
+            return;
+        }
     }
 
     /**
@@ -182,7 +221,7 @@ final class DbManager implements DbManagerInterface
     private function purgeStaleState(): void
     {
         $this->unitOfWork->clear();
-        $this->unitOfWork->identityMap()->clear();
+        $this->unitOfWork->setRollbackOnly(false);
     }
 
     /**
