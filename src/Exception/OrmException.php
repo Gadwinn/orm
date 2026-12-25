@@ -61,11 +61,28 @@ final class OrmException extends RuntimeException implements OrmExceptionInterfa
     }
 
     /**
+     * The primary key of a managed entity was modified. Writing it would hit
+     * whatever row owns the new key, so the flush is refused.
+     *
+     * @param class-string $entityClass
+     */
+    public static function identifierChanged(string $entityClass): self
+    {
+        return new self(
+            sprintf(
+                'The primary key of a managed entity of class %s was modified; '
+                . 'remove the entity and persist a new one instead.',
+                $entityClass,
+            )
+        );
+    }
+
+    /**
      * A raw database value could not be converted into its rich PHP
      * representation - e.g. a malformed temporal string reaching a
      * DateTimeImmutable property.
      */
-    public static function invalidTemporalValue(string $value, Throwable $previous): self
+    public static function invalidTemporalValue(string $value, ?Throwable $previous = null): self
     {
         return new self(
             sprintf('Cannot hydrate "%s" into a DateTimeImmutable instance.', $value),

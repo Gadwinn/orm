@@ -10,6 +10,7 @@ use G\Orm\Core\DbManager;
 use G\Orm\Driver\Pdo\PdoDriver;
 use G\Orm\Exception\ConnectionException;
 use Psr\EventDispatcher\EventDispatcherInterface;
+use SensitiveParameter;
 
 /**
  * Composition root for one or several databases.
@@ -30,8 +31,8 @@ use Psr\EventDispatcher\EventDispatcherInterface;
  *     (the exact contract of {@see PdoDriver::connect()})
  *   - URI string:      'mysql://db_user:db_password@127.0.0.1:3306/db_name'
  *     (scheme aliases like mariadb/postgres/mssql resolve to their PDO
- *     driver; percent-encoded credentials are decoded; recognised query
- *     parameters are kept, unknown ones - e.g. serverVersion - are ignored)
+ *     driver; percent-encoded credentials are decoded; query parameters are
+ *     options of the driver, and an unknown one is refused)
  *
  * Security: a URI may embed credentials, so when one cannot be parsed the
  * exception deliberately never echoes the configuration string.
@@ -66,12 +67,15 @@ final class OrmFactory
     private const SQLITE_MEMORY = ':memory:';
 
     /**
-     * URI query parameters forwarded to the connection options; anything
-     * else (serverVersion, ...) is configuration noise for other stacks and
-     * is deliberately dropped.
+     * URI query parameter other stacks (Doctrine) write in the same string;
+     * the only one ignored.
      */
-    private const URI_QUERY_OPTIONS = ['charset', 'unix_socket'];
+    private const URI_IGNORED_PARAMETER = 'serverVersion';
 
+    /** Options that belong to the other parts of the URI. */
+    private const URI_RESERVED_OPTIONS = [
+        'driver', 'dsn', 'host', 'port', 'dbname', 'path', 'user', 'password', 'options',
+    ];
     /**
      * A URL path that is really a Windows drive path ("/C:/data/app.db"):
      * the leading slash is an artefact of the URI form and must be removed.
@@ -95,7 +99,7 @@ final class OrmFactory
      *        PSR-14 dispatcher shared by every manager this factory builds.
      */
     public function __construct(
-        private readonly array $configurations,
+        #[SensitiveParameter] private readonly array $configurations,
         private readonly ?EventDispatcherInterface $dispatcher = null,
     ) {
     }
@@ -109,7 +113,7 @@ final class OrmFactory
      * @throws ConnectionException
      */
     public static function connect(
-        string|array $config,
+        #[SensitiveParameter] string|array $config,
         ?EventDispatcherInterface $dispatcher = null
     ): DbManagerInterface {
         return (new self([self::DEFAULT_CONNECTION => $config], $dispatcher))->manager();
@@ -162,7 +166,7 @@ final class OrmFactory
      *
      * @throws ConnectionException When a URI cannot be parsed.
      */
-    public static function normalise(string|array $config): array
+    public static function normalise(#[SensitiveParameter] string|array $config): array
     {
         if (is_array($config)) {
             return $config;
@@ -182,18 +186,21 @@ final class OrmFactory
      *
      * @throws ConnectionException
      */
-    private static function fromUri(string $uri): array
+    private static function fromUri(#[SensitiveParameter] string $uri): array
     {
         if (str_starts_with(strtolower($uri), self::SQLITE_URI_PREFIX)) {
             return self::sqliteOptions(substr($uri, strlen(self::SQLITE_URI_PREFIX)));
         }
 
         $parts = parse_url($uri);
-
-        if ($parts === false || !isset($parts['scheme'])) {
+        // A reserved character left as is in the password moves the host into
+        // the path, the query or the fragment.
+        $rest = ($parts['path'] ?? '') . ($parts['query'] ?? '');
+        if ($parts === false || !isset($parts['scheme']) || isset($parts['fragment']) || str_contains($rest, '@')) {
             // Deliberately never echo the URI: it may carry credentials.
             throw new ConnectionException(
-                'The connection URI cannot be parsed; it is not echoed here because it may carry credentials.'
+                'The connection URI cannot be parsed; it is not echoed here because it may carry credentials. '
+                . 'Percent-encode the reserved characters of the user and password.'
             );
         }
 
@@ -252,11 +259,14 @@ final class OrmFactory
     }
 
     /**
-     * Keep only the recognised query parameters of a URI.
+     * Turn the query parameters of a URI into driver options. The driver
+     * refuses the ones it does not know.
      *
-     * @return array<string, string>
+     * @return array<string, mixed>
+     *
+     * @throws ConnectionException
      */
-    private static function queryOptions(string $query): array
+    private static function queryOptions(#[SensitiveParameter] string $query): array
     {
         if ($query === '') {
             return [];
@@ -265,12 +275,19 @@ final class OrmFactory
         parse_str($query, $parameters);
 
         $options = [];
-        foreach (self::URI_QUERY_OPTIONS as $key) {
-            if (isset($parameters[$key]) && is_string($parameters[$key])) {
-                $options[$key] = $parameters[$key];
+        foreach ($parameters as $key => $value) {
+            if ($key === self::URI_IGNORED_PARAMETER) {
+                continue;
             }
-        }
 
+            if (in_array($key, self::URI_RESERVED_OPTIONS, true)) {
+                throw new ConnectionException(
+                    sprintf('The connection URI must not set "%s" in its query string.', $key)
+                );
+            }
+
+            $options[(string) $key] = $value;
+        }
         return $options;
     }
 }

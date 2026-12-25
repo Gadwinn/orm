@@ -96,4 +96,30 @@ interface HydratorInterface
      * @throws \G\Orm\Exception\MetadataException
      */
     public function extractIdentifier(object $entity): int|string|array|null;
+
+    /**
+     * Convert a non-null lookup value to the type of the property mapped to a
+     * column, so the engine never has to guess: on MySQL, comparing a text
+     * column with the integer 0 matches every value that starts with a letter.
+     *
+     * Returns null when the value cannot exist in that column. A column with
+     * no mapped property gets the value back untouched.
+     *
+     * @param class-string $entityClass
+     *
+     * @throws \G\Orm\Exception\MetadataException
+     */
+    public function toColumnValue(string $entityClass, string $column, mixed $value): mixed;
+
+    /**
+     * The mapped properties whose column is absent from a row.
+     *
+     * @param class-string         $entityClass
+     * @param array<string, mixed> $row
+     *
+     * @return list<string>
+     *
+     * @throws \G\Orm\Exception\MetadataException
+     */
+    public function missingProperties(string $entityClass, array $row): array;
 }

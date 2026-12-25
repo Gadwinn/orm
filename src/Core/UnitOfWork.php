@@ -25,6 +25,7 @@ use G\Orm\Event\BeforeInsertEvent;
 use G\Orm\Event\BeforeUpdateEvent;
 use G\Orm\Event\Changeset;
 use G\Orm\Exception\OrmException;
+use G\Orm\Exception\TransactionException;
 use G\Orm\Query\QueryBuilder;
 use Psr\EventDispatcher\EventDispatcherInterface;
 use ReflectionClass;
@@ -109,6 +110,13 @@ final class UnitOfWork implements UnitOfWorkInterface
     private array $loadedFields = [];
 
     /**
+     * Properties a partial selection left out, by entity. They are diffed like
+     * the others: assigning one of them writes it.
+     *
+     * @var array<int, list<string>>
+     */
+    private array $missing = [];
+    /**
      * Memoised lifecycle-hook index: entity class => attribute class => the
      * reflected methods carrying that attribute, in declaration order. Built
      * lazily, once per class, on first use.
@@ -126,6 +134,8 @@ final class UnitOfWork implements UnitOfWorkInterface
      * silent state duplication.
      */
     private bool $flushing = false;
+
+    private bool $rollbackOnly = false;
 
     public function __construct(
         private readonly ConnectionInterface $connection,
@@ -170,6 +180,69 @@ final class UnitOfWork implements UnitOfWorkInterface
         $this->managed[$objectId] = $entity;
         $this->snapshots[$objectId] = $this->hydrator->extractState($entity, $loadedFields);
         $this->loadedFields[$objectId] = $loadedFields;
+        unset($this->missing[$objectId]);
+    }
+
+    public function load(string $entityClass, array $row): object
+    {
+        $entity = $this->hydrator->hydrate($entityClass, $row);
+        $identifier = $this->hydrator->extractIdentifier($entity);
+        if ($identifier === null) {
+            return $entity;
+        }
+
+        $missing = $this->hydrator->missingProperties($entityClass, $row);
+        $known = $this->identityMap->get($entityClass, $identifier);
+        if ($known instanceof $entityClass) {
+            $this->complete($known, $entity, $missing);
+
+            return $known;
+        }
+
+        $this->register($entity, $identifier);
+        if ($missing !== []) {
+            $this->missing[spl_object_id($entity)] = $missing;
+        }
+
+        return $entity;
+    }
+
+    public function isPartial(object $entity): bool
+    {
+        return isset($this->missing[spl_object_id($entity)]);
+    }
+
+    /**
+     * Copy into a partial entity the properties a richer row brings.
+     *
+     * @param list<string> $stillMissing
+     */
+    private function complete(object $entity, object $source, array $stillMissing): void
+    {
+        $objectId = spl_object_id($entity);
+        $schema = $this->metadata->getSchemaFor($entity::class);
+        $current = $this->hydrator->extractState($entity);
+        $state = $this->hydrator->extractState($source);
+
+        foreach (array_diff($this->missing[$objectId] ?? [], $stillMissing) as $field) {
+            $column = $schema->getProperty($field)?->getColumnName() ?? $field;
+            // NULL counts, for a property that had no value at all when the row was read.
+            $assigned = $this->changedColumns(
+                array_intersect_key($current, [$column => null]),
+                $this->snapshots[$objectId] ?? []
+            ) !== [];
+            if (!$assigned) {
+                $property = new ReflectionProperty($entity::class, $field);
+                $property->setValue($entity, $property->getValue($source));
+            }
+
+            $this->snapshots[$objectId][$column] = $state[$column] ?? null;
+        }
+
+        $this->missing[$objectId] = array_values(array_intersect($this->missing[$objectId] ?? [], $stillMissing));
+        if ($this->missing[$objectId] === []) {
+            unset($this->missing[$objectId]);
+        }
     }
 
     public function detach(object $entity): void
@@ -182,6 +255,7 @@ final class UnitOfWork implements UnitOfWorkInterface
             $this->managed[$objectId],
             $this->snapshots[$objectId],
             $this->loadedFields[$objectId],
+            $this->missing[$objectId],
         );
 
         $this->identityMap->remove($entity);
@@ -210,31 +284,33 @@ final class UnitOfWork implements UnitOfWorkInterface
 
         $ownsTransaction = !$this->connection->inTransaction();
         if ($ownsTransaction) {
+            $this->rollbackOnly = false;
             $this->connection->beginTransaction();
         }
 
         $this->flushing = true;
-
         try {
             $insertSync = $this->executeInserts();
             $updateSync = $this->executeUpdates($updates);
             $deleteSync = $this->executeDeletes();
 
             if ($ownsTransaction) {
+                if ($this->isRollbackOnly()) {
+                    // Raised by a hook or a listener, whose caller swallowed the error.
+                    throw TransactionException::rollbackOnly();
+                }
+
                 $this->connection->commit();
             }
         } catch (Throwable $exception) {
+            // The rows already written are lost either way: here with this
+            // flush's own transaction, or with the enclosing one, which must
+            // not be committed any more. The in-memory state no longer matches
+            // the database, so the next operation re-fetches clean rows.
+            $this->clear();
+            $this->rollbackOnly = !$ownsTransaction;
             if ($ownsTransaction) {
-                if ($this->connection->inTransaction()) {
-                    $this->connection->rollBack();
-                }
-
-                // The local transaction this flush owned has been rolled
-                // back; purge the now-stale in-memory state so the next
-                // operation re-fetches clean rows. When participating in an
-                // outer transaction, the owner handles the rollback and the
-                // purge instead.
-                $this->clear();
+                $this->rollBackQuietly();
             }
 
             throw $exception;
@@ -254,8 +330,34 @@ final class UnitOfWork implements UnitOfWorkInterface
         $this->managed = [];
         $this->snapshots = [];
         $this->loadedFields = [];
+        $this->missing = [];
 
         $this->identityMap->clear();
+    }
+
+    public function setRollbackOnly(bool $rollbackOnly): void
+    {
+        $this->rollbackOnly = $rollbackOnly;
+    }
+
+    public function isRollbackOnly(): bool
+    {
+        return $this->rollbackOnly;
+    }
+
+    /**
+     * Roll back after a failure. When the connection itself is lost, the
+     * rollback fails too; the original error is the one worth reporting.
+     */
+    private function rollBackQuietly(): void
+    {
+        try {
+            if ($this->connection->inTransaction()) {
+                $this->connection->rollBack();
+            }
+        } catch (TransactionException) {
+            return;
+        }
     }
 
     public function identityMap(): IdentityMapInterface
@@ -265,7 +367,8 @@ final class UnitOfWork implements UnitOfWorkInterface
 
     /**
      * Diff every managed entity against its snapshot and return the pending
-     * UPDATE descriptors. Primary-key columns are never part of the SET.
+     * UPDATE descriptors. Primary-key columns are never part of the SET: a
+     * modified key is refused.
      *
      * @return list<array{
      *     objectId: int,
@@ -285,22 +388,13 @@ final class UnitOfWork implements UnitOfWorkInterface
 
             $schema = $this->metadata->getSchemaFor($entity::class);
             $current = $this->hydrator->extractState($entity, $this->loadedFields[$objectId] ?? null);
-            $changes = $this->changedColumns($schema, $current, $this->snapshots[$objectId] ?? []);
+            $changes = $this->changedColumns($current, $this->snapshots[$objectId] ?? []);
 
             if ($changes === []) {
                 continue;
             }
 
-            $where = [];
-            foreach ($this->primaryKeyColumns($schema) as $column) {
-                // A null or missing key would compile to "pk = NULL", which
-                // matches no row: the UPDATE would silently write nothing.
-                if (!isset($current[$column])) {
-                    throw OrmException::entityWithoutIdentifier($entity::class, 'update');
-                }
-
-                $where[$column] = $current[$column];
-            }
+            $where = $this->rowIdentity($schema, $entity, $current, 'update');
 
             $updates[] = [
                 'objectId' => $objectId,
@@ -315,30 +409,61 @@ final class UnitOfWork implements UnitOfWorkInterface
 
     /**
      * Diff a freshly extracted state against a snapshot, returning only the
-     * changed, non-key columns. Shared by the initial dirty scan and the
-     * post-#[BeforeUpdate] re-evaluation.
+     * changed columns. Shared by the initial dirty scan and the
+     * post-#[BeforeUpdate] re-evaluation. A changed key column shows up here
+     * and is refused by rowIdentity().
      *
      * @param array<string, mixed> $current  state keyed by column name
      * @param array<string, mixed> $snapshot baseline state keyed by column name
      *
      * @return array<string, mixed>
      */
-    private function changedColumns(EntityMetadataInterface $schema, array $current, array $snapshot): array
+    private function changedColumns(array $current, array $snapshot): array
     {
-        $primaryKeyColumns = $this->primaryKeyColumns($schema);
-
         $changes = [];
         foreach ($current as $column => $value) {
-            if (in_array($column, $primaryKeyColumns, true)) {
-                continue;
-            }
-
             if (!array_key_exists($column, $snapshot) || $snapshot[$column] !== $value) {
                 $changes[$column] = $value;
             }
         }
 
         return $changes;
+    }
+
+    /**
+     * The column => value pairs that designate the row of an entity.
+     *
+     * A null or missing key would compile to "pk = NULL", which matches no
+     * row; a key modified since the entity was loaded designates another one.
+     *
+     * @param array<string, mixed> $current state keyed by column name
+     *
+     * @return array<string, mixed>
+     *
+     * @throws OrmException
+     */
+    private function rowIdentity(
+        EntityMetadataInterface $schema,
+        object $entity,
+        array $current,
+        string $operation
+    ): array {
+        $loaded = $this->snapshots[spl_object_id($entity)] ?? $current;
+
+        $identity = [];
+        foreach ($this->primaryKeyColumns($schema) as $column) {
+            if (!isset($current[$column])) {
+                throw OrmException::entityWithoutIdentifier($entity::class, $operation);
+            }
+
+            if ($current[$column] !== ($loaded[$column] ?? null)) {
+                throw OrmException::identifierChanged($entity::class);
+            }
+
+            $identity[$column] = $current[$column];
+        }
+
+        return $identity;
     }
 
     /**
@@ -361,20 +486,22 @@ final class UnitOfWork implements UnitOfWorkInterface
             $schema = $this->metadata->getSchemaFor($entity::class);
             $state = $this->hydrator->extractState($entity, null);
 
-            $this->writeBuilder()
-                ->insert($schema->getTableName())
-                ->values($state)
-                ->execute();
-
-            // Engine note: lastInsertId() without a sequence name covers
-            // MySQL/MariaDB/SQLite. PostgreSQL requires the sequence name (or
-            // INSERT ... RETURNING); generated identifiers are not yet
-            // supported there - assign the key explicitly instead.
-            $primaryKeyFields = $schema->getPrimaryKeyFields();
-            if (count($primaryKeyFields) === 1 && $this->hydrator->extractIdentifier($entity) === null) {
-                $this->assignGeneratedId($entity, $primaryKeyFields[0], $this->connection->lastInsertId());
+            // A single key left unset is generated by the database: the column
+            // is omitted, since an explicit NULL is refused by PostgreSQL and
+            // SQL Server.
+            $keys = $this->primaryKeyColumns($schema);
+            $generated = count($keys) === 1 && !isset($state[$keys[0]]);
+            if ($generated) {
+                unset($state[$keys[0]]);
             }
 
+            $builder = $this->writeBuilder()->insert($schema->getTableName())->values($state);
+            if ($generated) {
+                $id = $builder->executeForGeneratedKey($keys[0]);
+                $this->assignGeneratedId($entity, $schema->getPrimaryKeyFields()[0], $id);
+            } else {
+                $builder->execute();
+            }
             // Register identity the moment the id is known, inside the same
             // transaction, so an #[AfterInsert] hook or PSR-14 listener that
             // resolves the entity by id receives this very instance rather than
@@ -433,7 +560,8 @@ final class UnitOfWork implements UnitOfWorkInterface
             // Re-evaluate against the same snapshot so the hook's own mutations
             // are folded in.
             $current = $this->hydrator->extractState($entity, $this->loadedFields[$objectId] ?? null);
-            $changes = $this->changedColumns($schema, $current, $this->snapshots[$objectId] ?? []);
+            $changes = $this->changedColumns($current, $this->snapshots[$objectId] ?? []);
+            $this->rowIdentity($schema, $entity, $current, 'update');
 
             $sync[] = ['objectId' => $objectId, 'current' => $current];
 
@@ -478,28 +606,20 @@ final class UnitOfWork implements UnitOfWorkInterface
         $sync = [];
 
         foreach ($this->deletes as $objectId => $entity) {
-            // Guarded before any hook fires: an incomplete primary key would
-            // compile to "pk = NULL", a DELETE that matches nothing while
-            // hooks still ran and the entity was still de-registered as if it
-            // had been removed.
-            if ($this->hydrator->extractIdentifier($entity) === null) {
-                throw OrmException::entityWithoutIdentifier($entity::class, 'delete');
-            }
-
+            // Resolved before any hook fires, so a hook never runs for a row
+            // that will not be deleted.
+            $schema = $this->metadata->getSchemaFor($entity::class);
+            $identity = $this->rowIdentity($schema, $entity, $this->hydrator->extractState($entity), 'delete');
             $this->runHooks($entity, BeforeDelete::class);
             $this->dispatch(new BeforeDeleteEvent($entity));
-
-            $schema = $this->metadata->getSchemaFor($entity::class);
-            $state = $this->hydrator->extractState($entity, null);
 
             $builder = $this->writeBuilder()
                 ->delete()
                 ->from($schema->getTableName());
 
-            foreach ($this->primaryKeyColumns($schema) as $column) {
-                $builder->where($column, '=', $state[$column] ?? null);
+            foreach ($identity as $column => $value) {
+                $builder->where($column, '=', $value);
             }
-
             if ($builder->execute() === 0) {
                 throw OrmException::writeAffectedNoRow($entity::class, 'DELETE');
             }
@@ -560,6 +680,7 @@ final class UnitOfWork implements UnitOfWorkInterface
                 $this->managed[$objectId],
                 $this->snapshots[$objectId],
                 $this->loadedFields[$objectId],
+                $this->missing[$objectId],
             );
         }
     }
@@ -660,6 +781,7 @@ final class UnitOfWork implements UnitOfWorkInterface
 
     private function writeBuilder(): QueryBuilder
     {
-        return new QueryBuilder($this->compiler, $this->connection, $this->metadata);
+        // Without metadata: the table names are physical ones here.
+        return new QueryBuilder($this->compiler, $this->connection);
     }
 }

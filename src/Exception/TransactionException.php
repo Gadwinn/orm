@@ -12,4 +12,14 @@ use RuntimeException;
  */
 final class TransactionException extends RuntimeException implements OrmExceptionInterface
 {
+    /**
+     * An operation failed inside the transaction: committing would persist
+     * half of the unit.
+     */
+    public static function rollbackOnly(): self
+    {
+        return new self(
+            'The transaction was rolled back instead of committed: a nested operation failed inside it.'
+        );
+    }
 }

@@ -57,7 +57,8 @@ final class PdoResult implements ResultInterface
     {
         $normalised = [];
         foreach ($row as $column => $value) {
-            $normalised[(string) $column] = $value;
+            // PostgreSQL hands a bytea column over as a stream.
+            $normalised[(string) $column] = is_resource($value) ? stream_get_contents($value) : $value;
         }
 
         return $normalised;

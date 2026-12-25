@@ -34,14 +34,17 @@ final class PdoConnection implements ConnectionInterface
     private const DRIVER_MYSQL = 'mysql';
     private const DRIVER_PGSQL = 'pgsql';
     private const DRIVER_SQLSRV = 'sqlsrv';
+    private const DRIVER_SQLITE = 'sqlite';
 
+    /** First SQLite version that knows INSERT ... RETURNING. */
+    private const SQLITE_RETURNING_VERSION = '3.35.0';
     private readonly PlatformInterface $platform;
 
     public function __construct(
         private readonly PDO $pdo,
     ) {
         $name = $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
-        $this->platform = self::resolvePlatform(is_string($name) ? $name : '');
+        $this->platform = $this->resolvePlatform(is_string($name) ? $name : '');
     }
 
     public function getPlatform(): PlatformInterface
@@ -49,14 +52,22 @@ final class PdoConnection implements ConnectionInterface
         return $this->platform;
     }
 
-    private static function resolvePlatform(string $driverName): PlatformInterface
+    private function resolvePlatform(string $driverName): PlatformInterface
     {
         return match ($driverName) {
             self::DRIVER_MYSQL => new MySqlPlatform(),
             self::DRIVER_PGSQL => new PostgreSqlPlatform(),
             self::DRIVER_SQLSRV => new SqlServerPlatform(),
+            self::DRIVER_SQLITE => new SqlitePlatform($this->sqliteReturns()),
             default => new SqlitePlatform(),
         };
+    }
+
+    private function sqliteReturns(): bool
+    {
+        $version = $this->pdo->getAttribute(PDO::ATTR_SERVER_VERSION);
+
+        return is_string($version) && version_compare($version, self::SQLITE_RETURNING_VERSION, '>=');
     }
 
     public function beginTransaction(): void
@@ -154,6 +165,6 @@ final class PdoConnection implements ConnectionInterface
             throw new QueryException('Unable to prepare statement.');
         }
 
-        return new PdoStatement($statement);
+        return new PdoStatement($statement, $this->platform);
     }
 }

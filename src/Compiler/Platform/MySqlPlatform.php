@@ -27,4 +27,9 @@ final class MySqlPlatform extends AbstractPlatform
     {
         return $column . ' NOT REGEXP ' . $placeholder;
     }
+
+    protected function compileInsertValues(array $columns, string $output = ''): string
+    {
+        return $columns === [] ? ' () VALUES ()' : parent::compileInsertValues($columns, $output);
+    }
 }

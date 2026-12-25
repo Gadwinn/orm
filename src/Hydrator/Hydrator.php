@@ -16,6 +16,7 @@ use G\Orm\Hydrator\Type\ValueConverterInterface;
 use ReflectionClass;
 use ReflectionEnum;
 use ReflectionNamedType;
+use Stringable;
 
 /**
  * Reflection-based hydrator bridging the column world and the entity world.
@@ -41,7 +42,9 @@ use ReflectionNamedType;
 final class Hydrator implements HydratorInterface
 {
     private const INTEGER_PATTERN = '/^-?\d+$/D';
+    private const LEADING_ZEROS_PATTERN = '/^(-?)0+(?=\d)/';
     private const INT_TYPE = 'int';
+    private const STRING_TYPE = 'string';
 
     /**
      * Converters by property type name, custom registrations taking
@@ -144,6 +147,102 @@ final class Hydrator implements HydratorInterface
         return $identifier;
     }
 
+    public function toColumnValue(string $entityClass, string $column, mixed $value): mixed
+    {
+        $property = $this->propertyFor($entityClass, $column);
+        if ($property === null) {
+            return $value;
+        }
+
+        if ($this->converterFor($property) !== null) {
+            return $this->toDatabaseValue($property, $value);
+        }
+
+        $value = match (true) {
+            $value instanceof BackedEnum => $value->value,
+            $value instanceof Stringable => (string) $value,
+            default => $value,
+        };
+
+        $enumClass = $property->getEnumClass();
+        $type = $property->getType();
+        if ($enumClass !== null) {
+            $type = $this->isIntBacked($enumClass) ? self::INT_TYPE : self::STRING_TYPE;
+        }
+
+        return match ($type) {
+            self::INT_TYPE => $this->toInteger($value),
+            self::STRING_TYPE => is_string($value) || is_int($value) || is_float($value) ? (string) $value : null,
+            'float' => is_numeric($value) ? (float) $value : null,
+            'bool' => is_bool($value) || in_array($value, [0, 1, '0', '1'], true) ? (bool) $value : null,
+            default => $value,
+        };
+    }
+
+    public function missingProperties(string $entityClass, array $row): array
+    {
+        $missing = [];
+        foreach ($this->metadata->getSchemaFor($entityClass)->getProperties() as $name => $property) {
+            if ($this->keyOf($property->getColumnName(), $row) === null) {
+                $missing[] = $name;
+            }
+        }
+
+        return $missing;
+    }
+
+    /**
+     * @param class-string $entityClass
+     */
+    private function propertyFor(string $entityClass, string $column): ?PropertyMetadataInterface
+    {
+        foreach ($this->metadata->getSchemaFor($entityClass)->getProperties() as $property) {
+            if ($property->getColumnName() === $column) {
+                return $property;
+            }
+        }
+
+        return null;
+    }
+
+    private function toInteger(mixed $value): ?int
+    {
+        if (is_bool($value)) {
+            return (int) $value;
+        }
+
+        // A float is written without a decimal part when it is an integer.
+        $literal = is_int($value) || is_float($value) || is_string($value) ? (string) $value : '';
+
+        // Refused by filter_var(), not by the engines.
+        $literal = preg_replace(self::LEADING_ZEROS_PATTERN, '$1', $literal) ?? '';
+
+        return preg_match(self::INTEGER_PATTERN, $literal) === 1
+            ? filter_var($literal, FILTER_VALIDATE_INT, FILTER_NULL_ON_FAILURE)
+            : null;
+    }
+
+    /**
+     * The key a column has in a row. Identifiers are not quoted, so an engine
+     * may return them in another case (PostgreSQL folds them to lower case).
+     *
+     * @param array<string, mixed> $row
+     */
+    private function keyOf(string $column, array $row): ?string
+    {
+        if (array_key_exists($column, $row)) {
+            return $column;
+        }
+
+        foreach ($row as $key => $value) {
+            if (strcasecmp((string) $key, $column) === 0) {
+                return (string) $key;
+            }
+        }
+
+        return null;
+    }
+
     /**
      * @template T of object
      *
@@ -167,11 +266,10 @@ final class Hydrator implements HydratorInterface
                 continue;
             }
 
-            $column = $propertyMetadata->getColumnName();
-            if (!array_key_exists($column, $row)) {
+            $column = $this->keyOf($propertyMetadata->getColumnName(), $row);
+            if ($column === null) {
                 continue;
             }
-
             $value = $this->toPhpValue($propertyMetadata, $row[$column]);
             $reflection->getProperty($propertyName)->setValue($entity, $value);
         }

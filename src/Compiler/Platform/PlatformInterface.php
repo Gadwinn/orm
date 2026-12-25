@@ -62,4 +62,22 @@ interface PlatformInterface
      * @param bool $ordered Whether the statement already carries an ORDER BY.
      */
     public function compileLimitOffset(?int $limit, ?int $offset, bool $ordered): string;
+
+    /**
+     * Compile a single-row INSERT with one placeholder per column.
+     *
+     * When $generatedKey names a column left to the database, the statement
+     * also returns its value as a one-row, one-column result set. An engine
+     * without such a syntax emits the plain INSERT, and the caller falls back
+     * to the last insert id of the connection.
+     *
+     * @param list<string> $columns Empty only when $generatedKey is set.
+     */
+    public function compileInsert(string $table, array $columns, ?string $generatedKey = null): string;
+
+    /**
+     * The date() format of the temporal literals this engine reads without
+     * ambiguity, whatever the session settings.
+     */
+    public function getDateTimeFormat(): string;
 }

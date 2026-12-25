@@ -67,4 +67,36 @@ final class DateTimeImmutableConverterTest extends TestCase
 
         (new DateTimeImmutableConverter())->fromDatabase('not-a-date');
     }
+
+    public function testAValueIsConvertedToTheDefaultTimeZone(): void
+    {
+        $timezone = date_default_timezone_get();
+        date_default_timezone_set('Europe/Paris');
+
+        try {
+            $converter = new DateTimeImmutableConverter();
+            $noonUtc = new DateTimeImmutable('2026-07-01 12:00:00', new \DateTimeZone('UTC'));
+
+            $stored = $converter->toDatabase($noonUtc);
+            self::assertSame('2026-07-01 14:00:00', $stored);
+
+            $read = $converter->fromDatabase($stored);
+            self::assertInstanceOf(DateTimeImmutable::class, $read);
+            self::assertSame($noonUtc->getTimestamp(), $read->getTimestamp());
+        } finally {
+            date_default_timezone_set($timezone);
+        }
+    }
+
+    public function testAnEmptyOrRelativeStringIsNotADate(): void
+    {
+        foreach (['', ' ', 'now', 'tomorrow', '@0', '+1 day'] as $value) {
+            try {
+                (new DateTimeImmutableConverter())->fromDatabase($value);
+                self::fail(sprintf('"%s" should have been refused.', $value));
+            } catch (OrmException $exception) {
+                self::assertStringContainsString('Cannot hydrate', $exception->getMessage());
+            }
+        }
+    }
 }

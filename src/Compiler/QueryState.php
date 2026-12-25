@@ -52,6 +52,10 @@ final class QueryState
     public array $values = [];
 
     /**
+     * Column an INSERT leaves to the database and reads back.
+     */
+    public ?string $generatedKey = null;
+    /**
      * @var list<array{type: string, table: string, condition: string}>
      */
     public array $joins = [];
