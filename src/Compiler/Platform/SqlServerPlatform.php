@@ -23,6 +23,11 @@ final class SqlServerPlatform extends AbstractPlatform
     protected const string CLOSING_QUOTE = ']';
 
     /**
+     * With a space instead of the "T", a DATETIME column would read the month
+     * and the day according to the language of the login.
+     */
+    protected const string DATE_TIME_FORMAT = 'Y-m-d\TH:i:s';
+    /**
      * Platform name used in compile-time rejection messages.
      */
     private const PLATFORM_NAME = 'sqlsrv';
@@ -48,6 +53,11 @@ final class SqlServerPlatform extends AbstractPlatform
             return '';
         }
 
+        if ($limit === 0) {
+            // FETCH refuses zero rows: skip every row instead.
+            return ($ordered ? '' : ' ORDER BY (SELECT NULL)')
+                . ' OFFSET ' . PHP_INT_MAX . ' ROWS FETCH NEXT 1 ROWS ONLY';
+        }
         $sql = ($ordered ? '' : ' ORDER BY (SELECT NULL)') . ' OFFSET ' . ($offset ?? 0) . ' ROWS';
 
         if ($limit !== null) {
@@ -55,5 +65,22 @@ final class SqlServerPlatform extends AbstractPlatform
         }
 
         return $sql;
+    }
+
+    /**
+     * OUTPUT goes through a table variable, the only form a table with
+     * triggers accepts. SCOPE_IDENTITY() would miss non-identity defaults.
+     */
+    public function compileInsert(string $table, array $columns, ?string $generatedKey = null): string
+    {
+        if ($generatedKey === null) {
+            return parent::compileInsert($table, $columns);
+        }
+
+        $output = ' OUTPUT INSERTED.' . $generatedKey . ' INTO @generated';
+
+        return 'SET NOCOUNT ON; DECLARE @generated TABLE (id NVARCHAR(4000)); '
+            . 'INSERT INTO ' . $table . $this->compileInsertValues($columns, $output) . '; '
+            . 'SELECT id FROM @generated; SET NOCOUNT OFF';
     }
 }

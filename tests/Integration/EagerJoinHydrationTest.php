@@ -35,7 +35,6 @@ final class EagerJoinHydrationTest extends OrmTestCase
             $this->compiler,
             $recording,
             $this->metadata,
-            $this->hydrator,
             $this->unitOfWork(),
         );
         $builder->from(User::class, 'u')->join(Address::class, 'a');
@@ -204,7 +203,6 @@ final class EagerJoinHydrationTest extends OrmTestCase
             $this->compiler,
             $this->connection,
             $this->metadata,
-            $this->hydrator,
             $unitOfWork ?? $this->unitOfWork(),
         );
     }

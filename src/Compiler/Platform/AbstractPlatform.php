@@ -27,6 +27,8 @@ abstract class AbstractPlatform implements PlatformInterface
      */
     protected const ?string UNLIMITED = null;
 
+    protected const string DATE_TIME_FORMAT = 'Y-m-d H:i:s';
+
     public function quoteIdentifier(string $identifier): string
     {
         $quoted = array_map(
@@ -54,5 +56,28 @@ abstract class AbstractPlatform implements PlatformInterface
         }
 
         return $sql;
+    }
+
+    public function compileInsert(string $table, array $columns, ?string $generatedKey = null): string
+    {
+        return 'INSERT INTO ' . $table . $this->compileInsertValues($columns);
+    }
+
+    public function getDateTimeFormat(): string
+    {
+        return static::DATE_TIME_FORMAT;
+    }
+
+    /**
+     * @param list<string> $columns
+     */
+    protected function compileInsertValues(array $columns, string $output = ''): string
+    {
+        if ($columns === []) {
+            return $output . ' DEFAULT VALUES';
+        }
+
+        return ' (' . implode(', ', $columns) . ')' . $output
+            . ' VALUES (' . implode(', ', array_fill(0, count($columns), '?')) . ')';
     }
 }

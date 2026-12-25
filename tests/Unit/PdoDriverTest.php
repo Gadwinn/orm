@@ -68,7 +68,7 @@ final class PdoDriverTest extends TestCase
             self::markTestSkipped('pdo_mysql is not loaded.');
         }
 
-        $attribute = (new \ReflectionMethod(PdoDriver::class, 'mysqlFoundRowsAttribute'))->invoke(new PdoDriver());
+        $attribute = (new \ReflectionMethod(PdoDriver::class, 'mysqlAttribute'))->invoke(new PdoDriver(), 'FOUND_ROWS');
         self::assertIsInt($attribute);
         $options = new \ReflectionMethod(PdoDriver::class, 'pdoOptions');
 
@@ -109,5 +109,73 @@ final class PdoDriverTest extends TestCase
         $this->expectExceptionMessage('Connection options must be scalar values');
 
         (new PdoDriver())->connect(['dsn' => ['not', 'scalar']]);
+    }
+
+    public function testTlsOptionsReachTheDsn(): void
+    {
+        $dsn = new \ReflectionMethod(PdoDriver::class, 'resolveDsn');
+
+        self::assertSame(
+            "pgsql:host=db;port=5432;dbname=app;client_encoding=utf8;sslmode=verify-full;sslrootcert='/my certs/ca.pem'",
+            $dsn->invoke(new PdoDriver(), [
+                'driver' => 'pgsql',
+                'host' => 'db',
+                'port' => 5432,
+                'dbname' => 'app',
+                'charset' => 'utf8',
+                'sslmode' => 'verify-full',
+                'sslrootcert' => '/my certs/ca.pem',
+            ])
+        );
+        self::assertSame(
+            'sqlsrv:Server=db,1433;Database=app;Encrypt=1;TrustServerCertificate=0',
+            $dsn->invoke(new PdoDriver(), [
+                'driver' => 'sqlsrv',
+                'host' => 'db',
+                'port' => 1433,
+                'dbname' => 'app',
+                'encrypt' => true,
+                'trust_server_certificate' => false,
+            ])
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    #[\PHPUnit\Framework\Attributes\TestWith([['driver' => 'pgsql', 'host' => 'db', 'ssl_mode' => 'require'], 'ssl_mode'])]
+    #[\PHPUnit\Framework\Attributes\TestWith([['driver' => 'mysql', 'host' => 'db', 'sslmode' => 'require'], 'sslmode'])]
+    #[\PHPUnit\Framework\Attributes\TestWith([['dsn' => 'pgsql:host=db', 'sslmode' => 'require'], 'sslmode'])]
+    #[\PHPUnit\Framework\Attributes\TestWith([['driver' => 'mysql', 'host' => 'db', 'ssl_verify' => true], 'ssl_ca'])]
+    #[\PHPUnit\Framework\Attributes\TestWith([['driver' => 'mysql', 'host' => 'db;unix_socket=/x'], '";"'])]
+    public function testAnOptionThatWouldBeIgnoredIsRefused(array $options, string $expected): void
+    {
+        $this->expectException(ConnectionException::class);
+        $this->expectExceptionMessage($expected);
+
+        (new PdoDriver())->connect($options);
+    }
+
+    public function testMysqlTlsOptionsBecomeAttributes(): void
+    {
+        if (!extension_loaded('pdo_mysql')) {
+            self::markTestSkipped('pdo_mysql is not loaded.');
+        }
+
+        $attribute = static function (string $name): int {
+            $value = (new \ReflectionMethod(PdoDriver::class, 'mysqlAttribute'))->invoke(new PdoDriver(), $name);
+            self::assertIsInt($value);
+
+            return $value;
+        };
+        $options = (new \ReflectionMethod(PdoDriver::class, 'pdoOptions'))->invoke(
+            new PdoDriver(),
+            ['ssl_ca' => '/ca.pem', 'ssl_verify' => 'false'],
+            'mysql:host=db'
+        );
+
+        self::assertIsArray($options);
+        self::assertSame('/ca.pem', $options[$attribute('SSL_CA')]);
+        self::assertFalse($options[$attribute('SSL_VERIFY_SERVER_CERT')]);
     }
 }

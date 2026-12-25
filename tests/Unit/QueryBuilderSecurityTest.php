@@ -8,7 +8,7 @@ use G\Orm\Exception\QueryException;
 use G\Orm\Query\QueryBuilder;
 use G\Orm\Tests\OrmTestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
-
+use PHPUnit\Framework\Attributes\DataProvider;
 /**
  * Injection-prevention guards on the query builder: operators and sort
  * directions are held to closed whitelists, and every column reaching a clause
@@ -103,7 +103,7 @@ final class QueryBuilderSecurityTest extends OrmTestCase
             ->havingRaw('COUNT(*) > ?', [5]);
 
         self::assertSame(
-            'SELECT customer_id FROM orders GROUP BY customer_id HAVING COUNT(*) > ?',
+            'SELECT customer_id FROM orders GROUP BY customer_id HAVING (COUNT(*) > ?)',
             $builder->toSql()
         );
         self::assertSame([5], $builder->getBindings());
@@ -117,7 +117,7 @@ final class QueryBuilderSecurityTest extends OrmTestCase
             ->whereRaw('LOWER(email) = ?', ['ada@example.com']);
 
         self::assertSame(
-            'SELECT * FROM users WHERE active = ? AND LOWER(email) = ?',
+            'SELECT * FROM users WHERE active = ? AND (LOWER(email) = ?)',
             $builder->toSql()
         );
         self::assertSame([1, 'ada@example.com'], $builder->getBindings());
@@ -130,7 +130,7 @@ final class QueryBuilderSecurityTest extends OrmTestCase
             ->whereRaw("JSON_EXTRACT(meta, '$.tier') = ?", ['gold']);
 
         self::assertSame(
-            "SELECT * FROM users WHERE JSON_EXTRACT(meta, '\$.tier') = ?",
+            "SELECT * FROM users WHERE (JSON_EXTRACT(meta, '\$.tier') = ?)",
             $builder->toSql()
         );
         self::assertSame(['gold'], $builder->getBindings());
@@ -199,5 +199,129 @@ final class QueryBuilderSecurityTest extends OrmTestCase
 
         self::assertSame('INSERT INTO users (name, email) VALUES (?, ?)', $insert->toSql());
         self::assertSame('UPDATE users SET name = ?, email = ?', $update->toSql());
+    }
+
+    /**
+     * Dropping one of these clauses in silence would write more rows than
+     * asked.
+     */
+    public function testAWriteRefusesTheClausesItCannotCarry(): void
+    {
+        $delete = fn (): QueryBuilder => $this->builder()->from('logs')->delete();
+        $update = fn (): QueryBuilder => $this->builder()->update('logs')->set('a', 1);
+        $insert = fn (): QueryBuilder => $this->builder()->insert('logs')->values('a', 1);
+
+        $refused = [
+            'DELETE LIMIT' => $delete()->limit(2),
+            'DELETE ORDER BY' => $delete()->orderBy('id'),
+            'DELETE JOIN' => $delete()->join('users', 'users.id = logs.user_id'),
+            'DELETE VALUES/SET' => $delete()->set('a', 1),
+            'UPDATE LIMIT' => $update()->limit(2),
+            'UPDATE OFFSET' => $update()->offset(2),
+            'UPDATE JOIN' => $update()->join('users', 'users.id = logs.user_id'),
+            'UPDATE GROUP BY' => $update()->groupBy('id'),
+            'UPDATE HAVING' => $update()->havingRaw('COUNT(*) > 1'),
+            'INSERT WHERE' => $insert()->whereRaw('1 = 1'),
+            'SELECT VALUES/SET' => $this->builder()->from('logs')->set('a', 1),
+        ];
+
+        foreach ($refused as $label => $builder) {
+            [$statement, $clause] = explode(' ', $label, 2);
+
+            try {
+                $builder->toSql();
+                self::fail($label . ' should have been refused.');
+            } catch (QueryException $exception) {
+                self::assertSame(
+                    sprintf('%s does not support the %s clause.', $statement, $clause),
+                    $exception->getMessage()
+                );
+            }
+        }
+    }
+
+    public function testADeleteTargetsASingleTable(): void
+    {
+        $this->expectException(QueryException::class);
+
+        $this->builder()->from('logs', 'users')->delete()->toSql();
+    }
+
+    public function testAnOrInsideARawExpressionStaysInsideIt(): void
+    {
+        $builder = $this->builder()->from('docs')->whereRaw('kind = ? OR kind = ?', ['a', 'b']);
+        $builder->where('owner', '=', 1);
+
+        self::assertSame('SELECT * FROM docs WHERE (kind = ? OR kind = ?) AND owner = ?', $builder->toSql());
+    }
+
+    public function testBetweenTakesExactlyTwoValues(): void
+    {
+        foreach ([[1], [1, 2, 3], [], 1] as $value) {
+            try {
+                $this->builder()->from('docs')->where('id', 'BETWEEN', $value);
+                self::fail('BETWEEN should have refused the value.');
+            } catch (QueryException $exception) {
+                self::assertStringContainsString('exactly two', $exception->getMessage());
+            }
+        }
+
+        self::assertSame(
+            [1, 2],
+            $this->builder()->from('docs')->where('id', 'BETWEEN', ['min' => 1, 'max' => 2])->getBindings()
+        );
+    }
+
+    public function testAKeyedListIsBoundByPosition(): void
+    {
+        $builder = $this->builder()->from('docs');
+        $builder->where('id')->in(['x' => 1, 'y' => 2]);
+
+        self::assertSame([1, 2], $builder->getBindings());
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function dataUnsafeTables(): array
+    {
+        return [
+            'second statement' => ['users; DROP TABLE logs'],
+            'union' => ['users UNION SELECT secret FROM logs'],
+            'subquery' => ['(SELECT 1) t'],
+            'comment' => ['users --'],
+            'closed quote' => ['`users` x` y'],
+            'column list' => ['users (id)'],
+            'line feed at the end' => ["users u\n"],
+            'empty' => [''],
+        ];
+    }
+
+    #[DataProvider('dataUnsafeTables')]
+    public function testRejectsUnsafeTableEverywhere(string $table): void
+    {
+        $calls = [
+            static fn (QueryBuilder $builder) => $builder->from($table),
+            static fn (QueryBuilder $builder) => $builder->from('users', $table),
+            static fn (QueryBuilder $builder) => $builder->insert($table),
+            static fn (QueryBuilder $builder) => $builder->update($table),
+            static fn (QueryBuilder $builder) => $builder->from('users')->leftJoin($table, 'a = b'),
+        ];
+
+        foreach ($calls as $call) {
+            try {
+                $call($this->builder());
+                $this->fail('Accepted: ' . $table);
+            } catch (QueryException $exception) {
+                $this->assertStringContainsString('Unsafe SQL table', $exception->getMessage());
+            }
+        }
+    }
+
+    public function testAcceptsQualifiedQuotedAndAliasedTables(): void
+    {
+        foreach (['users', 'users u', 'shop.users AS u', '"order"', '`my table` t', '[db].[dbo].[order] o'] as $table) {
+            $this->assertStringContainsString(' FROM ' . $table, $this->builder()->from($table)->toSql());
+        }
     }
 }

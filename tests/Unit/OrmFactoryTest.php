@@ -161,4 +161,64 @@ final class OrmFactoryTest extends TestCase
         self::assertSame([['one' => 1]], $orm->query('SELECT 1 AS one'));
         self::assertSame([['one' => 1]], OrmFactory::connect('sqlite:///:memory:')->query('SELECT 1 AS one'));
     }
+
+    public function testQueryParametersBecomeDriverOptions(): void
+    {
+        self::assertSame(
+            ['driver' => 'pgsql', 'host' => 'db.local', 'dbname' => 'shop', 'sslmode' => 'verify-full'],
+            OrmFactory::normalise('postgres://db.local/shop?sslmode=verify-full')
+        );
+    }
+
+    /**
+     * A reserved character left as is in the password moves the host: the
+     * credentials would be sent to another server.
+     */
+    public function testAnUnencodedPasswordIsRefusedWithoutBeingEchoed(): void
+    {
+        $uris = [
+            'mysql://app:1#secret@db.local/shop',
+            'mysql://app:1?secret@db.local/shop',
+            'mysql://app:1/secret@db.local/shop',
+        ];
+
+        foreach ($uris as $uri) {
+            try {
+                OrmFactory::normalise($uri);
+                self::fail('The URI should have been refused.');
+            } catch (ConnectionException $exception) {
+                self::assertStringNotContainsString('secret', $exception->getMessage());
+            }
+        }
+    }
+
+    public function testTheQueryStringCannotReplaceTheTargetOfTheUri(): void
+    {
+        $this->expectException(ConnectionException::class);
+        $this->expectExceptionMessage('must not set "dsn"');
+
+        OrmFactory::normalise('mysql://db.local/shop?dsn=sqlite::memory:');
+    }
+
+    public function testCredentialsStayOutOfTheTrace(): void
+    {
+        $previous = ini_set('zend.exception_ignore_args', '0');
+
+        try {
+            OrmFactory::connect(['driver' => 'no_such_driver', 'host' => 'x', 'user' => 'u', 'password' => 'TopSecret']);
+            self::fail('The connection should have failed.');
+        } catch (ConnectionException $exception) {
+            $dump = '';
+            foreach ([$exception, $exception->getPrevious()] as $thrown) {
+                foreach ($thrown?->getTrace() ?? [] as $frame) {
+                    if (str_starts_with($frame['class'] ?? '', 'G\\Orm\\') || ($frame['class'] ?? '') === 'PDO') {
+                        $dump .= print_r($frame['args'] ?? [], true);
+                    }
+                }
+            }
+            self::assertStringNotContainsString('TopSecret', $dump);
+        } finally {
+            ini_set('zend.exception_ignore_args', (string) $previous);
+        }
+    }
 }

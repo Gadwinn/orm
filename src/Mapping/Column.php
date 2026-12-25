@@ -17,7 +17,7 @@ use Attribute;
  *     #[Column]
  *     private string $name;
  *
- *     #[Column(name: 'e-mail', length: 255, nullable: true, unique: true)]
+ *     #[Column(name: 'email_address', length: 255, nullable: true, unique: true)]
  *     private ?string $email;
  *
  * When `name` is null, the implementation derives the column name from the

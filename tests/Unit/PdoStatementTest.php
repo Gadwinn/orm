@@ -110,4 +110,51 @@ final class PdoStatementTest extends TestCase
 
         $statement->execute([1, null]);
     }
+
+    public function testRichValuesAreReducedToTheirDatabaseForm(): void
+    {
+        $stringable = new class implements \Stringable {
+            public function __toString(): string
+            {
+                return 'text';
+            }
+        };
+        $values = [
+            [1234567890.123456, '1234567890.123456'],
+            [0.1, '0.1'],
+            [5.0, '5'],
+            [\G\Orm\Tests\Fixture\Status::cases()[0], \G\Orm\Tests\Fixture\Status::cases()[0]->value],
+            [new \DateTimeImmutable('2026-03-04 05:06:07'), '2026-03-04 05:06:07'],
+            [$stringable, 'text'],
+        ];
+
+        foreach ($values as [$value, $expected]) {
+            $rows = $this->connection()->prepare('SELECT ? AS v')->execute([$value])->fetchAll();
+            self::assertSame([['v' => $expected]], $rows);
+        }
+    }
+
+    public function testAStreamIsSentWhole(): void
+    {
+        $stream = fopen('php://memory', 'w+b');
+        self::assertIsResource($stream);
+        fwrite($stream, "\x00\x01\xff");
+        rewind($stream);
+
+        $rows = $this->connection()->prepare('SELECT ? AS v')->execute([$stream])->fetchAll();
+
+        self::assertSame([['v' => "\x00\x01\xff"]], $rows);
+    }
+
+    public function testAnArrayOrAPlainObjectIsRefused(): void
+    {
+        foreach ([['x'], new \stdClass()] as $value) {
+            try {
+                $this->connection()->prepare('SELECT ?')->execute([$value]);
+                self::fail('The value should have been refused.');
+            } catch (QueryException $exception) {
+                self::assertStringContainsString('cannot be bound', $exception->getMessage());
+            }
+        }
+    }
 }

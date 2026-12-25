@@ -9,14 +9,15 @@ use G\Orm\Compiler\QueryState;
 use G\Orm\Compiler\SqlCompilerInterface;
 use G\Orm\Compiler\StatementType;
 use G\Orm\Contract\Driver\ConnectionInterface;
-use G\Orm\Contract\HydratorInterface;
 use G\Orm\Contract\MetadataReaderInterface;
 use G\Orm\Contract\QueryBuilderInterface;
 use G\Orm\Contract\QueryExpressionClauseInterface;
 use G\Orm\Contract\UnitOfWorkInterface;
 use G\Orm\Exception\QueryException;
 use G\Orm\Mapping\RelationType;
+use G\Orm\Mapping\Table;
 use Generator;
+use ReflectionClass;
 use ReflectionProperty;
 
 /**
@@ -63,6 +64,7 @@ final class QueryBuilder implements QueryBuilderInterface
      */
     private const ALLOWED_DIRECTIONS = ['ASC', 'DESC'];
 
+    private const BETWEEN_BOUNDS = 2;
     /**
      * A bare or singly-qualified identifier ("col" or "alias.col"). It rejects
      * whitespace, punctuation, parentheses and operators - exactly the payload
@@ -77,8 +79,14 @@ final class QueryBuilder implements QueryBuilderInterface
      */
     private const IDENTIFIER_PATTERN = '/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$/D';
 
-    private QueryState $state;
+    /**
+     * A table: one to three names (bare, or quoted for a reserved word), then an optional alias.
+     */
+    private const TABLE_PATTERN = '/^(?<name>[A-Za-z_][A-Za-z0-9_]*|"[^"\0]+"|`[^`\0]+`|\[[^\]\0]+\])'
+        . '(?:\.(?&name)){0,2}(?:\s+(?:AS\s+)?[A-Za-z_][A-Za-z0-9_]*)?$/Di';
+    private const QUOTED_ALIAS_PREFIX = 't_';
 
+    private QueryState $state;
     /**
      * Active entity context (the from() entity), resolved natively by from()
      * when it is given a mapped entity class. Required for entity-style joins
@@ -120,7 +128,6 @@ final class QueryBuilder implements QueryBuilderInterface
         private readonly SqlCompilerInterface $compiler,
         private readonly ConnectionInterface $connection,
         private readonly ?MetadataReaderInterface $metadataReader = null,
-        private readonly ?HydratorInterface $hydrator = null,
         private readonly ?UnitOfWorkInterface $unitOfWork = null,
     ) {
         $this->state = new QueryState();
@@ -146,7 +153,7 @@ final class QueryBuilder implements QueryBuilderInterface
         for ($index = 0; $index < $count; $index++) {
             $table = $tables[$index];
 
-            if ($this->metadataReader === null || !class_exists($table)) {
+            if ($this->metadataReader === null || !$this->isEntity($table)) {
                 $resolved[] = $table;
 
                 continue;
@@ -156,8 +163,8 @@ final class QueryBuilder implements QueryBuilderInterface
 
             // A mapped entity may be followed by its alias; a following token
             // that is itself a class is the next table, not an alias.
-            $alias = $physical;
-            if (isset($tables[$index + 1]) && !class_exists($tables[$index + 1])) {
+            $alias = $this->defaultAlias($physical);
+            if (isset($tables[$index + 1]) && !$this->isEntity($tables[$index + 1])) {
                 $alias = $tables[++$index];
             }
 
@@ -170,8 +177,8 @@ final class QueryBuilder implements QueryBuilderInterface
             }
         }
 
+        array_walk($resolved, $this->assertSafeTable(...));
         $this->state->from = $resolved;
-
         return $this;
     }
 
@@ -201,7 +208,7 @@ final class QueryBuilder implements QueryBuilderInterface
 
     /**
      * @param literal-string $expression
-     * @param list<mixed>    $bindings
+     * @param array<mixed>   $bindings
      */
     public function whereRaw(string $expression, array $bindings = []): static
     {
@@ -222,7 +229,7 @@ final class QueryBuilder implements QueryBuilderInterface
 
     /**
      * @param literal-string $expression
-     * @param list<mixed>    $bindings
+     * @param array<mixed>   $bindings
      */
     public function havingRaw(string $expression, array $bindings = []): static
     {
@@ -238,7 +245,7 @@ final class QueryBuilder implements QueryBuilderInterface
      * expression is emitted verbatim by the compiler with its own positional
      * bindings, combined with the preceding predicate using AND.
      *
-     * @param list<mixed> $bindings
+     * @param array<mixed> $bindings
      *
      * @return array{boolean: string, column: string, operator: string, values: list<mixed>, raw: bool}
      */
@@ -248,7 +255,7 @@ final class QueryBuilder implements QueryBuilderInterface
             'boolean' => 'AND',
             'column' => $expression,
             'operator' => '',
-            'values' => $bindings,
+            'values' => array_values($bindings),
             'raw' => true,
         ];
     }
@@ -350,6 +357,7 @@ final class QueryBuilder implements QueryBuilderInterface
 
     public function insert(string $table): static
     {
+        $this->assertSafeTable($table);
         $this->state->type = StatementType::Insert;
         $this->state->table = $table;
 
@@ -363,6 +371,7 @@ final class QueryBuilder implements QueryBuilderInterface
 
     public function update(string $table): static
     {
+        $this->assertSafeTable($table);
         $this->state->type = StatementType::Update;
         $this->state->table = $table;
 
@@ -448,12 +457,11 @@ final class QueryBuilder implements QueryBuilderInterface
     public function getEntities(): array
     {
         $metadata = $this->metadataReader;
-        $hydrator = $this->hydrator;
         $unitOfWork = $this->unitOfWork;
 
-        if ($metadata === null || $hydrator === null || $unitOfWork === null) {
+        if ($metadata === null || $unitOfWork === null) {
             throw new QueryException(
-                'getEntities() requires a metadata reader, a hydrator and a unit of work; '
+                'getEntities() requires a metadata reader and a unit of work; '
                 . 'build the query through a repository or pass them to the constructor.'
             );
         }
@@ -478,7 +486,7 @@ final class QueryBuilder implements QueryBuilderInterface
             $this->state->columns = $originalColumns;
         }
 
-        return $this->ventilate($rows, $rootClass, $rootAlias, $hydrator, $unitOfWork);
+        return $this->ventilate($rows, $rootClass, $rootAlias, $unitOfWork);
     }
 
     public function first(): ?array
@@ -498,6 +506,36 @@ final class QueryBuilder implements QueryBuilderInterface
         $statement = $this->connection->prepare($compiled->sql);
 
         return $statement->execute($compiled->bindings)->rowCount();
+    }
+
+    /**
+     * Execute an INSERT that leaves $column to the database and return the
+     * value it was given. Used by the Unit Of Work only.
+     *
+     * @internal
+     *
+     * @throws QueryException When the database reports no value.
+     */
+    public function executeForGeneratedKey(string $column): int|string
+    {
+        $this->assertSafeIdentifier($column);
+        $this->state->generatedKey = $column;
+
+        $compiled = $this->compile();
+        $result = $this->connection->prepare($compiled->sql)->execute($compiled->bindings);
+
+        // Every row is fetched: SQLite cannot commit while a statement is
+        // still open.
+        $key = $result->isResultSet()
+            ? array_values($result->fetchAll()[0] ?? [])[0] ?? null
+            : $this->connection->lastInsertId();
+
+        // MySQL answers 0 when the table has no auto-increment column.
+        if ((!is_int($key) && !is_string($key)) || in_array($key, [0, '0', ''], true)) {
+            throw QueryException::missingGeneratedKey($column);
+        }
+
+        return $key;
     }
 
     public function toSql(): string
@@ -571,6 +609,25 @@ final class QueryBuilder implements QueryBuilderInterface
     }
 
     /**
+     * Whether a name given as a table is a mapped entity. A class of the
+     * global namespace only counts when it is mapped, since a table may share
+     * its name with a PHP class ("locale", "attribute").
+     *
+     * @phpstan-assert-if-true class-string $name
+     */
+    private function isEntity(string $name): bool
+    {
+        if (!class_exists($name)) {
+            return false;
+        }
+
+        $class = new ReflectionClass($name);
+
+        return str_contains($name, '\\')
+            || ($class->getName() === $name && $class->getAttributes(Table::class) !== []);
+    }
+
+    /**
      * Guard a column/identifier token bound for a clause that cannot be
      * parameterised (WHERE/HAVING column, ORDER BY / GROUP BY term). Accepts a
      * bare or singly-qualified identifier only; anything else is an injection
@@ -580,6 +637,16 @@ final class QueryBuilder implements QueryBuilderInterface
     {
         if (preg_match(self::IDENTIFIER_PATTERN, $identifier) !== 1) {
             throw new QueryException(sprintf('Unsafe SQL identifier "%s".', $identifier));
+        }
+    }
+
+    /**
+     * @throws QueryException When the text is more than a table and its alias: a subquery goes through query($sql).
+     */
+    private function assertSafeTable(string $table): void
+    {
+        if (preg_match(self::TABLE_PATTERN, $table) !== 1) {
+            throw new QueryException(sprintf('Unsafe SQL table "%s".', $table));
         }
     }
 
@@ -602,14 +669,30 @@ final class QueryBuilder implements QueryBuilderInterface
     {
         return match (strtoupper($operator)) {
             'IS NULL', 'IS NOT NULL' => [],
-            'IN', 'NOT IN', 'BETWEEN' => array_values(is_array($value) ? $value : [$value]),
+            'IN', 'NOT IN' => array_values(is_array($value) ? $value : [$value]),
+            'BETWEEN' => $this->bounds($value),
             default => [$value],
         };
     }
 
+    /**
+     * The two values of a BETWEEN. One more or less would shift the bindings
+     * of the predicates that follow.
+     *
+     * @return list<mixed>
+     */
+    private function bounds(mixed $value): array
+    {
+        if (!is_array($value) || count($value) !== self::BETWEEN_BOUNDS) {
+            throw new QueryException('BETWEEN expects exactly two values.');
+        }
+
+        return array_values($value);
+    }
+
     private function addJoin(string $type, string $tableOrEntity, ?string $aliasOrCondition): static
     {
-        if (class_exists($tableOrEntity)) {
+        if ($this->isEntity($tableOrEntity)) {
             return $this->addEntityJoin($type, $tableOrEntity, $aliasOrCondition);
         }
 
@@ -619,6 +702,7 @@ final class QueryBuilder implements QueryBuilderInterface
             );
         }
 
+        $this->assertSafeTable($tableOrEntity);
         $this->state->joins[] = ['type' => $type, 'table' => $tableOrEntity, 'condition' => $aliasOrCondition];
 
         return $this;
@@ -652,13 +736,20 @@ final class QueryBuilder implements QueryBuilderInterface
 
         $relation = null;
         foreach ($schema->getRelations() as $candidate) {
-            if ($candidate->getTargetEntity() === $targetEntity) {
-                $relation = $candidate;
-
-                break;
+            if ($candidate->getTargetEntity() !== $targetEntity) {
+                continue;
             }
-        }
 
+            if ($relation !== null) {
+                throw new QueryException(sprintf(
+                    'Several relations from %s to %s are declared: join the table by name with an explicit condition.',
+                    $this->currentEntityClass,
+                    $targetEntity
+                ));
+            }
+
+            $relation = $candidate;
+        }
         if ($relation === null) {
             throw new QueryException(
                 sprintf('No relation from %s to %s is declared.', $this->currentEntityClass, $targetEntity)
@@ -666,8 +757,8 @@ final class QueryBuilder implements QueryBuilderInterface
         }
 
         $targetTable = $this->metadataReader->getSchemaFor($targetEntity)->getTableName();
-        $alias ??= $targetTable;
-
+        $alias ??= $this->defaultAlias($targetTable);
+        $this->assertSafeTable($this->aliasedTable($targetTable, $alias));
         $condition = sprintf(
             '%s.%s = %s.%s',
             $this->rootAlias,
@@ -691,6 +782,21 @@ final class QueryBuilder implements QueryBuilderInterface
         ];
 
         return $this;
+    }
+
+    /**
+     * The table name without its schema, which cannot prefix a column. A quoted name ("order") is
+     * often a reserved word: its alias is t_order.
+     */
+    private function defaultAlias(string $table): string
+    {
+        $dot = strrpos($table, '.');
+
+        $name = $dot === false ? $table : substr($table, $dot + 1);
+
+        return preg_match('/^\w+$/D', $name) === 1
+            ? $name
+            : self::QUOTED_ALIAS_PREFIX . trim((string) preg_replace('/\W+/', '_', $name), '_');
     }
 
     /**
@@ -757,7 +863,6 @@ final class QueryBuilder implements QueryBuilderInterface
         array $rows,
         string $rootClass,
         string $rootAlias,
-        HydratorInterface $hydrator,
         UnitOfWorkInterface $unitOfWork
     ): array {
         /** @var array<int, true> $seen */
@@ -765,7 +870,7 @@ final class QueryBuilder implements QueryBuilderInterface
         $roots = [];
 
         foreach ($rows as $row) {
-            $root = $this->hydrateAliased($rootClass, $rootAlias, $row, $hydrator, $unitOfWork);
+            $root = $this->hydrateAliased($rootClass, $rootAlias, $row, $unitOfWork);
             if ($root === null) {
                 continue;
             }
@@ -777,7 +882,7 @@ final class QueryBuilder implements QueryBuilderInterface
             }
 
             foreach ($this->eagerJoins as $join) {
-                $related = $this->hydrateAliased($join['class'], $join['alias'], $row, $hydrator, $unitOfWork);
+                $related = $this->hydrateAliased($join['class'], $join['alias'], $row, $unitOfWork);
                 if ($related !== null) {
                     $this->link($root, $join['property'], $join['type'], $related);
                 }
@@ -788,12 +893,10 @@ final class QueryBuilder implements QueryBuilderInterface
     }
 
     /**
-     * Hydrate one alias's slice of a row, resolving the instance through the
-     * identity map so a row that repeats a key reuses the same object. A fresh
-     * instance is registered with the Unit Of Work - identity map entry plus
-     * original-state snapshot - so it is change-tracked from the moment it is
-     * returned. Returns null when the alias contributed no columns (its dataset
-     * was not selected) or only nulls (an unmatched outer join).
+     * Hydrate one alias's slice of a row through the Unit Of Work, so a row
+     * that repeats a key reuses the same, change-tracked instance. Returns
+     * null when the alias contributed no columns (its dataset was not
+     * selected) or only nulls (an unmatched outer join).
      *
      * @param class-string         $class
      * @param array<string, mixed> $row
@@ -802,28 +905,11 @@ final class QueryBuilder implements QueryBuilderInterface
         string $class,
         string $alias,
         array $row,
-        HydratorInterface $hydrator,
         UnitOfWorkInterface $unitOfWork
     ): ?object {
         $subRow = $this->subRowFor($alias, $row);
-        if ($subRow === null) {
-            return null;
-        }
 
-        $entity = $hydrator->hydrate($class, $subRow);
-        $identifier = $hydrator->extractIdentifier($entity);
-        if ($identifier === null) {
-            return $entity;
-        }
-
-        $identityMap = $unitOfWork->identityMap();
-        if ($identityMap->has($class, $identifier)) {
-            return $identityMap->get($class, $identifier) ?? $entity;
-        }
-
-        $unitOfWork->register($entity, $identifier);
-
-        return $entity;
+        return $subRow === null ? null : $unitOfWork->load($class, $subRow);
     }
 
     /**
@@ -844,7 +930,8 @@ final class QueryBuilder implements QueryBuilderInterface
         $prefix = $alias . '__';
         $sub = [];
         foreach ($row as $column => $value) {
-            if (str_starts_with($column, $prefix)) {
+            // PostgreSQL folds an unquoted alias to lower case.
+            if (strncasecmp($column, $prefix, strlen($prefix)) === 0) {
                 $sub[substr($column, strlen($prefix))] = $value;
             }
         }

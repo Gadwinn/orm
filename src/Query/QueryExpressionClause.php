@@ -78,12 +78,12 @@ final class QueryExpressionClause implements QueryExpressionClauseInterface
 
     public function in(array $values): QueryBuilderInterface
     {
-        return $this->push('IN', $values);
+        return $this->push('IN', array_values($values));
     }
 
     public function notIn(array $values): QueryBuilderInterface
     {
-        return $this->push('NOT IN', $values);
+        return $this->push('NOT IN', array_values($values));
     }
 
     public function between(mixed $min, mixed $max): QueryBuilderInterface

@@ -77,14 +77,14 @@ interface QueryExpressionClauseInterface
     /**
      * column IN (...values)
      *
-     * @param list<mixed> $values
+     * @param array<mixed> $values
      */
     public function in(array $values): QueryBuilderInterface;
 
     /**
      * column NOT IN (...values)
      *
-     * @param list<mixed> $values
+     * @param array<mixed> $values
      */
     public function notIn(array $values): QueryBuilderInterface;
 
